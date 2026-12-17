@@ -109,8 +109,13 @@ Installed with `--autostart`, the bridge behaves like Ollama's server:
   something explicitly stops it or the machine reboots. After a reboot the
   first request simply starts it again.
 - **If you load the model in the Strata app anyway,** the bridge notices
-  within seconds and proxies to it — the two never collide, because Strata
-  itself refuses to run two instances of the same model.
+  within seconds and proxies to it. **One caveat — profiles:** Strata only
+  refuses a second instance of the same *profile*, not of the same *model*.
+  If the bridge's autostart is up under its own auto-detected profile while
+  the app loads under its own (`app-1`), you get two engines for one model,
+  and on a GPU that fits a single engine the second dies with `out of
+  memory`. Pin the bridge to the app's profile (`./install.sh
+  --autostart=app-1`) so the two share one instance.
 
 To stop a headless instance (e.g. to hand VRAM back to the Strata app):
 

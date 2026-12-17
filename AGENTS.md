@@ -157,8 +157,11 @@ Flow (`ensureBackend()` → `autostart(profile)`):
 4. If no saved profile exists at
    `~/.config/strata/profiles/<profile>.json`, one is created from the
    installed run config: `strata profile create <profile> --from-config
-   <runconfig>`. (The desktop app keeps its own profiles — e.g. `app-1` —
-   in the same store; autostart ignores them.)
+   <runconfig>`. The desktop app keeps its own profiles — e.g. `app-1` —
+   in the same store. Auto-detection (step 2) never selects them: it
+   derives the profile name from the install config's `model_name`. To make
+   the bridge and the app share a single instance instead of running two
+   engines, pin `STRATA_BRIDGE_PROFILE` to the app's profile — see §5.1.
 5. `strata runtime start --profile <profile> --wait <seconds> --output json`
    is spawned with piped stdio. Strata itself spawns a **detached owner
    host** (`strata_control.runtime --host <profile>`), which keeps the
@@ -209,6 +212,40 @@ Guards and interactions:
   `probe_http_*`.
 - Stopping a headless instance is Strata's job, not the bridge's:
   `strata runtime stop --profile <profile>`.
+
+### 5.1 Sharing one instance with the Strata app
+
+A GPU that fits a single engine of the model can run only one instance of
+it. The desktop app and the bridge choose profiles independently: the app
+owns `app-1` (and similar), while the bridge's auto-detected profile is
+named after the model (e.g. `qwen4-35b-a3b-balanced`). Strata does **not**
+dedupe across profiles — if both start an engine for the same model, the
+second allocation fails (`native dense arena alloc: out of memory`, engine
+exit 1) and the model never becomes ready. This is exactly what happens
+when the bridge's autostart loads first and the app then tries to load.
+
+Point both at the **same** profile and Strata's one-owner-per-profile lock
+yields a single engine:
+
+- Pin the bridge to the app's profile. Fresh install:
+  `./install.sh --autostart=app-1` (bakes `STRATA_BRIDGE_PROFILE=app-1`
+  into the unit). Existing install: add a drop-in
+  `~/.config/systemd/user/strata-bridge.service.d/profile.conf`:
+
+  ```ini
+  [Service]
+  Environment=STRATA_BRIDGE_PROFILE=app-1
+  ```
+
+  List the app's profiles with `ls ~/.config/strata/profiles/`.
+- Whichever side loads first owns the instance; the other attaches. The
+  desktop, the bridge's autostart, and every harness then share one engine.
+- Caveat: a desktop profile's `source_config` references a
+  `~/.strata/data/native-instances/<uuid>.json` file. If Strata removes
+  that file (cleanup/update), `runtime start --profile <p>` fails on the
+  missing file even though the desktop still loads (it inlines its launch
+  config). Repoint `source_config` in the profile JSON at a surviving
+  instance to restore the bridge's CLI path (§10).
 
 ## 6. What the bridge does NOT do
 
@@ -334,6 +371,8 @@ Limitations:
 | `401` from harness despite bridge | Bridge running an old `proxy.mjs` after repo update | Re-run `./install.sh` (copies the new proxy and restarts) |
 | Harness shows model but generation hangs | Strata engine still loading (can take minutes for large models) | Wait; Strata's `/health` reports `loaded: true` when ready |
 | Node version errors in `journalctl` | Unit points at a removed Node install | Re-run `./install.sh` (re-resolves the binary) |
+| Desktop app engine dies on load (`EngineDied`, `out of memory`) while a bridge instance is up | Bridge and app each started an engine for the same model under different profiles; the GPU fits one | Share one profile — pin `STRATA_BRIDGE_PROFILE` to the app's profile (§5.1), then stop the duplicate instance |
+| `runtime start --profile <p>` fails: source/instance file not found | The profile's `source_config` points at a deleted `~/.strata/data/native-instances/<uuid>.json` | Repoint `source_config` in `~/.config/strata/profiles/<p>.json` at a surviving instance file |
 
 Debug one-shot:
 

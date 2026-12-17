@@ -194,6 +194,27 @@ function runCli(python, cli, args) {
   });
 }
 
+/** Compact failure reason from `runtime start` (its JSON stdout carries the state). */
+function describeStartFailure(out, errOut) {
+  const trimmed = out.trim();
+  const candidates = trimmed ? [trimmed, ...trimmed.split("\n").reverse()] : [];
+  for (const text of candidates) {
+    try {
+      const j = JSON.parse(text);
+      if (j && typeof j === "object") {
+        const why = [j.state, j.reason, j.detail, j.error]
+          .filter((v) => typeof v === "string" && v).join(": ");
+        if (why) return ` — ${why.slice(0, 300)}`;
+      }
+    } catch { /* not this line's JSON; keep looking */ }
+  }
+  const extra = errOut.trim() || trimmed;
+  return extra ? `: ${extra.slice(0, 300)}` : "";
+}
+
+const LAUNCH_ATTEMPTS = 3;             // a launch can be raced (app restart, ...)
+const ATTEMPT_WAIT_MS = 4 * 60 * 1000; // one attempt's patience before re-checking
+
 let autostartPromise = null;
 
 /** Single-flight: start the model if nothing is running, wait for readiness. */
@@ -223,37 +244,65 @@ async function autostart(profile) {
     log(`autostart: saved profile "${profile}" from ${runCfg}`);
   }
 
-  let spawnErr = "", startDone = false, startCode = -1;
-  if (runtimeHostAlive(profile)) {
-    log(`autostart: instance "${profile}" already starting or running; waiting for it`);
-  } else {
+  const deadline = Date.now() + START_WAIT_MS;
+
+  /** Poll every 3 s (up to capMs) until a healthy server appears. */
+  const waitForHealthy = async (capMs) => {
+    const until = Math.min(deadline, Date.now() + capMs);
+    while (Date.now() < until) {
+      await sleep(3000);
+      const b = resolveBackend(true);
+      if (b && b.port && (await probeHealthy(b.port))) return b;
+    }
+    return null;
+  };
+
+  // A single launch can be raced by things outside the bridge (e.g. the
+  // Strata app restarting and reclaiming the model), so retry a few times
+  // before giving up — the waiting request just waits longer.
+  let attempt = 0;
+  while (Date.now() < deadline) {
+    if (runtimeHostAlive(profile)) {
+      // An owner host is starting or running (Strata app, or an earlier
+      // attempt whose CLI already exited) — wait for it, don't duplicate it.
+      log(`autostart: instance "${profile}" already starting or running; waiting for it`);
+      const b = await waitForHealthy(ATTEMPT_WAIT_MS);
+      if (b) { log(`autostart: model ready on port ${b.port}`); return b; }
+      continue;  // owner gone without a server: re-evaluate (may launch)
+    }
+    if (attempt >= LAUNCH_ATTEMPTS) break;
+    attempt++;
+
+    let spawnErr = "", startDone = false, startCode = -1, out = "", errOut = "";
     // `runtime start` spawns a detached owner host (survives this bridge);
     // the CLI itself exits once the model reports ready (or on failure).
     const child = spawn(cli.python, [cli.cli, "runtime", "start", "--profile", profile,
       "--wait", String(Math.floor(START_WAIT_MS / 1000) - 60), "--output", "json"],
       { stdio: ["ignore", "pipe", "pipe"] });
-    let errOut = "";
-    child.stdout.on("data", () => {});
+    child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { errOut += d; });
     child.on("error", (e) => { spawnErr = String(e.message || e); startDone = true; });
     child.on("close", (code) => {
       startDone = true; startCode = code ?? -1;
-      if (startCode !== 0) log(`autostart: runtime start exited ${startCode}: ${errOut.trim()}`);
+      if (startCode !== 0) log(`autostart: runtime start exited ${startCode}${describeStartFailure(out, errOut)}`);
       else log("autostart: runtime start reports the model ready");
     });
-    log(`autostart: starting model "${profile}" (first request may take a few minutes)`);
-  }
+    log(`autostart: starting model "${profile}" (attempt ${attempt}/${LAUNCH_ATTEMPTS}; the first load may take a few minutes)`);
 
-  const deadline = Date.now() + START_WAIT_MS;
-  while (Date.now() < deadline) {
-    await sleep(3000);
-    if (spawnErr) { log(`autostart: failed to launch: ${spawnErr}`); return null; }
-    const b = resolveBackend(true);
-    if (b && b.port && (await probeHealthy(b.port))) {
-      log(`autostart: model ready on port ${b.port}`);
-      return b;
+    // Wait for this attempt to bear fruit: a server coming up ends it; a
+    // failed CLI with nothing up moves on to the next attempt.
+    const attemptDeadline = Math.min(deadline, Date.now() + ATTEMPT_WAIT_MS);
+    while (Date.now() < attemptDeadline) {
+      await sleep(3000);
+      const b = resolveBackend(true);
+      if (b && b.port && (await probeHealthy(b.port))) {
+        log(`autostart: model ready on port ${b.port}`);
+        return b;
+      }
+      if (spawnErr) { log(`autostart: failed to launch: ${spawnErr}`); return null; }
+      if (startDone && startCode !== 0 && !b) break;
     }
-    if (startDone && startCode !== 0 && !b) return null;  // launch failed, nothing came up
+    await sleep(5000);  // brief pause before re-evaluating
   }
   log("autostart: timed out waiting for the model to load");
   return null;

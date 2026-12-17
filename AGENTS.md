@@ -162,23 +162,31 @@ Flow (`ensureBackend()` → `autostart(profile)`):
 5. `strata runtime start --profile <profile> --wait <seconds> --output json`
    is spawned with piped stdio. Strata itself spawns a **detached owner
    host** (`strata_control.runtime --host <profile>`), which keeps the
-   engine alive independently of both the CLI child and the bridge.
+   engine alive independently of both the CLI child and the bridge. On a
+   non-zero exit both streams are folded into one log line (the JSON
+   stdout carries `state`/`reason`/`detail`; stderr is often empty).
 6. Polling every 3 s until `START_WAIT_MS` (30 min): force-resolve the
    backend (§3) and `GET /health`; ready when the JSON reports `loaded:
    true` (or `status: "ok"` with a model). All requests arriving during the
    wait share one in-flight promise (single-flight), so concurrent harness
    calls trigger exactly one load.
-7. Failure handling: `runtime start` exiting non-zero with nothing coming up
-   fails fast (its stderr is logged); otherwise the poll runs to the
-   deadline, then `503`. The promise is reset on every outcome, so a later
-   request retries autostart.
+7. Failure handling: each launch attempt gets `ATTEMPT_WAIT_MS` (4 min) of
+   patience. `runtime start` exiting non-zero with nothing coming up does
+   **not** fail fast — the bridge retries the launch up to
+   `LAUNCH_ATTEMPTS` (3) times, because one attempt can be raced by
+   something outside the bridge (observed 2026-12-17: a headless instance
+   loaded fully, then was stopped externally while the Strata app cycled;
+   the app's own instance came up moments later). Only after the attempts
+   (or the deadline) run out does the request get its `503`. The promise is
+   reset on every outcome, so a later request starts autostart over.
 
 Guards and interactions:
 
 - If `~/.local/state/strata/runtime/<profile>.json` reports a live
   `host_pid`, the bridge does **not** spawn a second `runtime start` (Strata
-  would refuse with "already has a live managed runtime"); it just waits for
-  that instance to come up.
+  would refuse with "already has a live managed runtime"); it waits for that
+  instance to come up (bounded, 4 min per wait, then re-evaluates — a dying
+  owner host must not stall the whole 30-min budget).
 - A bridge restart mid-load is safe: the owner host is detached, and the
   restarted bridge discovers the server through §3 like any other instance.
 - The headless server binds `127.0.0.1` (Strata's default) and runs keyless

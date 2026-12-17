@@ -361,6 +361,12 @@ function forward(backend, req, res, body, isRetry) {
   headers["content-length"] = String(body.length);
   // Avoid hop-by-hop confusion
   delete headers.connection;
+  // The buffered body goes out with the recomputed content-length as its only
+  // framing. A chunked client's transfer-encoding header would otherwise ride
+  // along and Node would re-frame the body as chunked — sending both headers,
+  // invalid per RFC 9112 §6.1. Strata tolerates that (TE wins there), but a
+  // stricter backend would 400 it; CL-only framing is clean for anyone.
+  delete headers["transfer-encoding"];
 
   const upstream = http.request(
     { host: "127.0.0.1", port: backend.port, path: req.url, method: req.method, headers },

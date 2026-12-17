@@ -115,7 +115,10 @@ Installed with `--autostart`, the bridge behaves like Ollama's server:
   the app loads under its own (`app-1`), you get two engines for one model,
   and on a GPU that fits a single engine the second dies with `out of
   memory`. Pin the bridge to the app's profile (`./install.sh
-  --autostart=app-1`) so the two share one instance.
+  --autostart=app-1`) so the two share one instance. Note: the desktop app
+  must be the one to *start* the instance — a bridge-launched instance is
+  not visible to the desktop's UI (it polls `models list`, which reports
+  `backend: null` for anything it didn't start itself).
 
 To stop a headless instance (e.g. to hand VRAM back to the Strata app):
 

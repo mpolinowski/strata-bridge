@@ -119,6 +119,18 @@ your harness config is not a secret — the bridge replaces it.
 The bridge forwards to the most recently loaded instance. See
 [AGENTS.md](AGENTS.md#multi-instance-behaviour) for details.
 
+**Can I load the model straight from opencode/Hermes, without Strata?**
+No — and the bridge doesn't try to. The model engine runs inside the Strata
+app; the bridge only proxies to it. So the one-time-per-boot flow stays:
+open Strata, load the model, and from then on every harness can use it with
+zero config changes — even across Strata restarts, which used to break the
+key every time. If Strata is closed, the bridge answers with a clear `503`
+instead of a cryptic auth error.
+
+## License
+
+[MIT](LICENSE)
+
 ## Technical details
 
 See [AGENTS.md](AGENTS.md) for the full specification: resolution algorithm,

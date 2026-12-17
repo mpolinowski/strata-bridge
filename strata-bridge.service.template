@@ -1,0 +1,13 @@
+[Unit]
+Description=Strata API bridge (stable endpoint, dynamic key/port)
+Documentation=__DOCS__
+
+[Service]
+Type=simple
+ExecStart=__NODE__ __HOME__/.config/strata-bridge/proxy.mjs
+Environment=STRATA_BRIDGE_PORT=__PORT__
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

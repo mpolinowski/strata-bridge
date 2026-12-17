@@ -1,0 +1,17 @@
+{
+  "strata": {
+    "npm": "@ai-sdk/openai-compatible",
+    "name": "Strata (local bridge)",
+    "options": {
+      "baseURL": "http://127.0.0.1:18600/v1",
+      "apiKey": "strata-bridge-local",
+      "headerTimeout": 900000
+    },
+    "models": {
+      "qwen4-35b-a3b-balanced": {
+        "name": "Strata model (via bridge)",
+        "limit": { "context": 131072, "output": 16384 }
+      }
+    }
+  }
+}

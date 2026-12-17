@@ -320,6 +320,12 @@ function sendError(res, status, message, type = "server_error") {
 }
 
 const server = http.createServer((req, res) => {
+  // A client that vanishes mid-request (harness timeout, Ctrl-C, cancelled
+  // SSE stream) makes writes to `res` fail; without this listener the
+  // ECONNRESET/EPIPE becomes an uncaught exception and kills the bridge —
+  // taking every other in-flight request down with it.
+  res.on("error", () => {});
+
   ensureBackend().then((backend) => {
     if (!backend || !backend.port) {
       sendError(res, 503,
@@ -334,8 +340,9 @@ const server = http.createServer((req, res) => {
     const chunks = [];
     let size = 0, tooBig = false;
     req.on("data", (c) => {
+      if (tooBig) return; // oversized: keep draining the body, discard it
       size += c.length;
-      if (size > MAX_BODY_BYTES) { tooBig = true; req.destroy(); return; }
+      if (size > MAX_BODY_BYTES) { tooBig = true; return; }
       chunks.push(c);
     });
     req.on("error", () => {});
@@ -364,6 +371,12 @@ function forward(backend, req, res, body, isRetry) {
         const fresh = resolveBackend(true);
         if (fresh && fresh.port) { forward(fresh, req, res, body, true); return; }
       }
+      // Client already gone when the reply lands: tear the upstream request
+      // down instead of streaming into a dead socket.
+      if (res.writableFinished || res.destroyed) { ures.destroy(); return; }
+      // ...and if it vanishes mid-stream, stop pulling from Strata so its
+      // server thread isn't left blocked writing to a socket nobody reads.
+      res.on("close", () => { try { ures.destroy(); } catch {} });
       res.writeHead(ures.statusCode || 502, ures.headers);
       ures.pipe(res); // streams SSE / chunked responses straight through
     },
@@ -379,6 +392,22 @@ function forward(backend, req, res, body, isRetry) {
 }
 
 server.on("clientError", (_e, socket) => { try { socket.end("HTTP/1.1 400 Bad Request\r\n\r\n"); } catch {} });
+
+// An unhandled 'error' here (e.g. the port got taken between boots) would
+// crash with a raw stack trace, and systemd's start limit would then park
+// the unit in start-limit-hit with no readable reason. Log, then exit.
+server.on("error", (err) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(
+      `strata-bridge: cannot listen on port ${LISTEN_PORT} — it is already in use. ` +
+      `Find the holder with 'ss -tlnp | grep ${LISTEN_PORT}', free it, ` +
+      `or re-run install.sh with --port <other>.`,
+    );
+  } else {
+    console.error(`strata-bridge: server error: ${err.message}`);
+  }
+  process.exit(1);
+});
 
 server.listen(LISTEN_PORT, LISTEN_HOST, () => {
   console.log(`strata-bridge listening on http://${LISTEN_HOST}:${LISTEN_PORT} (resolves live Strata key/port per request${AUTOSTART ? "; autostart: first request starts the model if none is loaded" : ""})`);

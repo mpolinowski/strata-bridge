@@ -135,6 +135,16 @@ Notes:
 - The model server Strata starts binds to `127.0.0.1` only, and runs
   keyless on loopback — same trust model as the app's own server, plus the
   bridge's loopback-only listener in front of it.
+- **If another service intercepts the model's port,** autostart fails in a
+  confusing way: the server starts and the model loads, but Strata's
+  readiness probe then gets an unexpected reply (e.g. `probe_http_404`)
+  and the instance stops. On one machine a Weaviate database living in a
+  network namespace silently intercepted `127.0.0.1:8080` (the default
+  port) — nothing showed in `ss`, the bind succeeded, yet every connection
+  reached Weaviate. If this happens, give the saved profile a different
+  port: edit `~/.config/strata/profiles/<profile>.json` and set
+  `"overrides": { "port": 18601 }` (any free port works; the bridge
+  discovers whatever port the instance ends up on).
 
 ## Day-to-day
 

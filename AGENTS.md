@@ -174,9 +174,10 @@ Flow (`ensureBackend()` → `autostart(profile)`):
    patience. `runtime start` exiting non-zero with nothing coming up does
    **not** fail fast — the bridge retries the launch up to
    `LAUNCH_ATTEMPTS` (3) times, because one attempt can be raced by
-   something outside the bridge (observed 2026-12-17: a headless instance
-   loaded fully, then was stopped externally while the Strata app cycled;
-   the app's own instance came up moments later). Only after the attempts
+   something outside the bridge (observed 2026-12-17: a headless instance loaded fully, then its owner stopped it after the
+   readiness probe hit a hijacked port — see the guard below — while the
+   operator's manual Strata restart brought its app instance up moments
+   later). Only after the attempts
    (or the deadline) run out does the request get its `503`. The promise is
    reset on every outcome, so a later request starts autostart over.
 
@@ -195,6 +196,17 @@ Guards and interactions:
   without a key only when none is configured — this path does exactly that.
 - All autostart activity is logged to stdout (journald) with an `autostart:`
   prefix. Nothing sensitive is logged; a headless instance has no API key.
+- **Port hijack is a real failure mode** (observed 2026-12-17): the run
+  config default port 8080 was being intercepted on this machine by a
+  Weaviate process in a separate network namespace (localhost DNAT; nothing
+  visible in `ss`, binding the port succeeds, yet every connection —
+  including Strata readiness probes — reaches Weaviate, which 404s
+  `/v1/telemetry`). The probe failure (`probe_http_404`) makes the owner
+  stop the instance, so the model appears to load and then die. Fix: give
+  the saved profile a `"port"` override on a free port (e.g. 18601) in
+  `~/.config/strata/profiles/<profile>.json`; `port` is one of Strata's
+  `OVERRIDE_KEYS`. The bridge logs a hint when `runtime start` fails with
+  `probe_http_*`.
 - Stopping a headless instance is Strata's job, not the bridge's:
   `strata runtime stop --profile <profile>`.
 
@@ -315,6 +327,7 @@ Limitations:
 |---|---|---|
 | `503` "no Strata model server is running" | Strata closed or model not loaded | Open Strata, load the model; the bridge picks it up within ~2 s |
 | `503` despite `--autostart` | On-demand start failed, timed out, or profile/run config missing | `journalctl --user -u strata-bridge` — lines prefixed `autostart:` say which step failed; verify `strata profile list` and that a `strata-*.json` exists under `~/.local/share/strata/install/` |
+| `runtime start` fails with `probe_http_404` (autostart) | Another service answers on the model port (e.g. a database with localhost DNAT — nothing shows in `ss`) | Find what really answers on the port, then set a `port` override in the saved profile (see §5 guards) |
 | First request very slow after boot | Model loading cold (normal with autostart) | Wait; subsequent requests are immediate. opencode's `headerTimeout` (900 s) covers it |
 | `502` "cannot reach Strata server" | Instance file/port raced a restart | Usually self-heals on retry; check `systemctl --user restart strata-bridge` if persistent |
 | Bridge service fails to start | Port `18600` already taken | `./install.sh --port <free port>` and update harness base URLs |

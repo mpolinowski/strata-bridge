@@ -284,8 +284,13 @@ async function autostart(profile) {
     child.on("error", (e) => { spawnErr = String(e.message || e); startDone = true; });
     child.on("close", (code) => {
       startDone = true; startCode = code ?? -1;
-      if (startCode !== 0) log(`autostart: runtime start exited ${startCode}${describeStartFailure(out, errOut)}`);
-      else log("autostart: runtime start reports the model ready");
+      if (startCode !== 0) {
+        const why = describeStartFailure(out, errOut);
+        log(`autostart: runtime start exited ${startCode}${why}`);
+        if (/probe_http_/.test(why)) {
+          log('autostart: hint: the readiness probe got an unexpected HTTP reply — something else is likely answering on the model\'s port (e.g. a database). Check the port; if it collides, set a "port" override in the Strata profile.');
+        }
+      } else log("autostart: runtime start reports the model ready");
     });
     log(`autostart: starting model "${profile}" (attempt ${attempt}/${LAUNCH_ATTEMPTS}; the first load may take a few minutes)`);
 

@@ -384,8 +384,12 @@ curl -v http://127.0.0.1:18699/v1/models
 ## 11. Upstream dependencies & version caveats
 
 The bridge depends on observable Strata implementation details, all
-observed in **Strata 0.2.32** (AppImage), control component **0.1.82**,
-engine **0.1.81-linux-x86_64-cuda-cuda13**:
+observed in **Strata 0.2.32** (AppImage), control component **0.1.83**,
+engine **0.1.83-linux-x86_64-cuda-cuda13**. Re-verified after a
+`strata update` on 2026-12-17 moved control 0.1.82→0.1.83 and engine +
+shape engine 0.1.81→0.1.83: bridge resolution, autostart, and completions
+all worked through the update with no bridge-side changes.
+The observable details relied on:
 
 1. The serve process is launched as a Python process whose cmdline contains
    `serve.server` plus `--config <path>` and `--port <n>`. (This also holds
@@ -406,6 +410,32 @@ the instance JSON, or switches to a different server implementation, the
 resolution step (§3) must be updated. Detection aid: `curl
 http://127.0.0.1:<strata port>/health` still works and reports
 `"api_key": true/false`, which can be used to sanity-check assumptions.
+
+### Strata updates are bridge-side no-ops
+
+`strata update` (engine + shape engine + control) requires no changes to
+strata-bridge, verified on 2026-12-17 (0.1.81→0.1.83 engine/shape,
+0.1.82→0.1.83 control):
+
+- The systemd unit runs `proxy.mjs` and does **not** pin a control
+  version. Autostart resolves the Strata CLI from the *newest*
+  `components/control/<version>/` folder (§5 step 3), and live-backend
+  resolution is per-request (§3), so a control update is picked up
+  automatically. Do not go looking for a version pin in the unit — there
+  isn't one.
+- A running model keeps the **old** engine until it is restarted. The
+  updater's `--start-again` reloads it; otherwise the bridge's autostart
+  does on the first request. The first autostart attempt after the swap
+  may exit non-zero (`helper program ... stopped by itself`) and succeed
+  on retry — that is normal retry behavior, not breakage.
+- Post-update verification: `GET /v1/models` through the bridge → 200,
+  one chat completion round-trip, and the control CLI's
+  `strata.py components engines` showing the new version `in use` for
+  both the base engine and the shape engine.
+
+The full update procedure (signed feed, disruptive-update warning,
+rollback via `strata.py components rollback`) lives in the Hermes skill
+`strata-headless-update`.
 
 ## 12. Security notes
 

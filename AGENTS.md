@@ -86,8 +86,9 @@ Design decisions:
    - `stat()` the config path; skip on error (file gone).
 3. If multiple candidates survive (up to 8 native instances can run), pick
    the one whose config file has the **newest mtime** — i.e. the most
-   recently loaded instance. See §8 for caveats.
-4. If no candidate: cache cleared, return `null` → caller answers `503`.
+   recently loaded instance. See §9 for caveats.
+4. If no candidate: cache cleared, return `null` → caller answers `503`, or
+   engages autostart when enabled (§5).
 5. Key acquisition: if the cached entry matches `(pid, configPath, port,
    mtimeMs)` and holds a non-empty key, reuse it (no file read). Otherwise
    `JSON.parse` the config file and take `.api_key`.
@@ -100,7 +101,7 @@ check bounds staleness of the key.
 If the upstream responds `401` (stale key — e.g. Strata restarted inside
 the cache window), the bridge drains the response, force-resolves the
 backend, and **retries the request exactly once** with the fresh key. This
-requires the request body to be buffered (§5), which is affordable because
+requires the request body to be buffered (§4), which is affordable because
 OpenAI-style request bodies are JSON documents.
 
 ## 4. HTTP semantics
@@ -122,33 +123,92 @@ OpenAI-style request bodies are JSON documents.
   `MAX_BODY_BYTES` (256 MiB) to enable the 401 retry; oversize requests get
   `413`. Response direction is never buffered.
 - **Error responses** (JSON, OpenAI-style `{"error":{message,type}}`):
-  - `503 service_unavailable` — no live Strata server found (message tells
-    the user to open the app and load the model);
+  - `503 service_unavailable` — no live Strata server found. Without
+    autostart the message tells the user to load a model; with autostart it
+    means the on-demand start failed or timed out (check the journal);
   - `502` — upstream connection error (includes the port it tried);
   - `413` — request body over 256 MiB.
 - **No timeouts** are imposed on upstream responses; long generations and
   long SSE streams pass through. `clientError` (malformed HTTP from the
   client) gets a bare `400` and connection close.
+- With autostart enabled (§5), a request arriving while no server is running
+  **blocks** while the model loads (bounded by `START_WAIT_MS`), then is
+  proxied normally.
 
-## 5. What the bridge does NOT do
+## 5. Autostart (lazy loading)
 
-- It does not start, stop, or supervise Strata. If Strata is closed, the
-  bridge returns `503` until the app loads a model.
+With `STRATA_BRIDGE_AUTOSTART=1` the bridge behaves like Ollama's server:
+nothing is loaded at login, and the first request starts the model.
+`STRATA_BRIDGE_PROFILE` pins the profile; when unset it is auto-detected.
+
+Flow (`ensureBackend()` → `autostart(profile)`):
+
+1. Every request first tries normal resolution (§3). Autostart only engages
+   when no live server is found — an already-loaded instance (app or
+   headless) short-circuits everything.
+2. Profile selection: `STRATA_BRIDGE_PROFILE`, else the `model_name` of the
+   unique `strata-*.json` under `~/.local/share/strata/install/` (written by
+   Strata setup). Zero or several matches → autostart stays off for that
+   request (`503`).
+3. Strata's CLI is resolved from the newest
+   `~/.local/share/strata/components/control/<version>/strata.py`, run with
+   the bundled interpreter (`python/bin/python3*`), falling back to
+   `python3` from PATH.
+4. If no saved profile exists at
+   `~/.config/strata/profiles/<profile>.json`, one is created from the
+   installed run config: `strata profile create <profile> --from-config
+   <runconfig>`. (The desktop app keeps its own profiles — e.g. `app-1` —
+   in the same store; autostart ignores them.)
+5. `strata runtime start --profile <profile> --wait <seconds> --output json`
+   is spawned with piped stdio. Strata itself spawns a **detached owner
+   host** (`strata_control.runtime --host <profile>`), which keeps the
+   engine alive independently of both the CLI child and the bridge.
+6. Polling every 3 s until `START_WAIT_MS` (30 min): force-resolve the
+   backend (§3) and `GET /health`; ready when the JSON reports `loaded:
+   true` (or `status: "ok"` with a model). All requests arriving during the
+   wait share one in-flight promise (single-flight), so concurrent harness
+   calls trigger exactly one load.
+7. Failure handling: `runtime start` exiting non-zero with nothing coming up
+   fails fast (its stderr is logged); otherwise the poll runs to the
+   deadline, then `503`. The promise is reset on every outcome, so a later
+   request retries autostart.
+
+Guards and interactions:
+
+- If `~/.local/state/strata/runtime/<profile>.json` reports a live
+  `host_pid`, the bridge does **not** spawn a second `runtime start` (Strata
+  would refuse with "already has a live managed runtime"); it just waits for
+  that instance to come up.
+- A bridge restart mid-load is safe: the owner host is detached, and the
+  restarted bridge discovers the server through §3 like any other instance.
+- The headless server binds `127.0.0.1` (Strata's default) and runs keyless
+  on loopback (the run config carries no `api_key`), so the bridge simply
+  omits the Authorization header. `serve/server.py` accepts requests
+  without a key only when none is configured — this path does exactly that.
+- All autostart activity is logged to stdout (journald) with an `autostart:`
+  prefix. Nothing sensitive is logged; a headless instance has no API key.
+- Stopping a headless instance is Strata's job, not the bridge's:
+  `strata runtime stop --profile <profile>`.
+
+## 6. What the bridge does NOT do
+
+- It does not stop, unload, or supervise Strata instances. With autostart
+  off (§5), a missing server yields `503` until something loads one.
 - It does not validate or transform model ids; Strata's `/v1/models` is the
   source of truth.
 - It does not log requests, keys, or bodies (stdout goes to journald; the
   only line printed at startup is the listen address).
 - It does not persist anything to disk.
 
-## 6. Deployment
+## 7. Deployment
 
 ### Files
 
 | Path | Purpose |
 |---|---|
 | `proxy.mjs` | the bridge (Node, zero dependencies) |
-| `strata-bridge.service.template` | systemd unit template (`__NODE__`, `__HOME__`, `__PORT__`, `__DOCS__` placeholders) |
-| `install.sh` | resolves Node, installs proxy + unit, enables/starts service, prints harness snippets |
+| `strata-bridge.service.template` | systemd unit template (`__NODE__`, `__HOME__`, `__PORT__`, `__AUTOSTART__`, `__PROFILE__`, `__DOCS__` placeholders) |
+| `install.sh` | resolves Node, installs proxy + unit, enables/starts service, prints harness snippets; `--autostart[=PROFILE]` enables lazy loading (§5) |
 | `uninstall.sh` | disables service, removes `~/.config/strata-bridge` and the unit |
 | `config/opencode-provider.json` | provider block to merge into opencode's `"provider"` |
 | `config/hermes-provider.yaml` | provider block to merge into Hermes' `providers:` |
@@ -163,9 +223,14 @@ OpenAI-style request bodies are JSON documents.
 - `sed` replacement values are escaped (`&`, `\`, `|`) before substitution.
 - Idempotent: re-running refreshes `proxy.mjs`, rewrites the unit, and
   restarts the service.
+- `--autostart` bakes `STRATA_BRIDGE_AUTOSTART=1` (and optionally
+  `STRATA_BRIDGE_PROFILE`) into the unit; without it both are empty and
+  autostart stays off.
 - Post-install it probes `GET /v1/models` through the bridge and reports
   whether a Strata model is currently loaded (`503` = not loaded yet, which
-  is normal and self-heals when the user loads one).
+  is normal and self-heals when the user loads one). With `--autostart` the
+  probe is skipped on purpose: hitting the bridge would trigger a model
+  load, defeating the lazy-load point.
 - It never modifies harness configs; snippets are printed for manual merge.
 
 ### Service
@@ -175,7 +240,10 @@ OpenAI-style request bodies are JSON documents.
 - `Type=simple`, `Restart=on-failure`, `RestartSec=2`,
   `WantedBy=default.target` (starts at user login).
 - `Environment=STRATA_BRIDGE_PORT=<port>` is baked into the unit at install
-  time.
+  time, plus `STRATA_BRIDGE_AUTOSTART` / `STRATA_BRIDGE_PROFILE` when
+  installed with `--autostart`.
+- The bridge restarting does **not** stop a headless model instance: the
+  owner host Strata spawns for it is detached (§5).
 
 Operational commands:
 
@@ -185,7 +253,7 @@ systemctl --user restart strata-bridge      # after editing the installed proxy.
 journalctl --user -u strata-bridge -f
 ```
 
-## 7. Harness integration specifics
+## 8. Harness integration specifics
 
 ### opencode (verified on v2.5.1)
 
@@ -218,7 +286,7 @@ Anything speaking OpenAI chat-completions works: set base URL to the bridge,
 API key to any string. Vision input works (Strata's server accepts image
 content for vision-capable models); the bridge is content-agnostic.
 
-## 8. Multi-instance behaviour
+## 9. Multi-instance behaviour
 
 Strata supports up to 8 concurrent native instances. The bridge forwards to
 the instance whose config file was written most recently (latest load).
@@ -233,11 +301,13 @@ Limitations:
   `/v1/models` and match on the requested model — not implemented; the
   single-model case (the overwhelmingly common one) is what this targets.
 
-## 9. Failure modes & troubleshooting
+## 10. Failure modes & troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `503` "no Strata model server is running" | Strata closed or model not loaded | Open Strata, load the model; the bridge picks it up within ~2 s |
+| `503` despite `--autostart` | On-demand start failed, timed out, or profile/run config missing | `journalctl --user -u strata-bridge` — lines prefixed `autostart:` say which step failed; verify `strata profile list` and that a `strata-*.json` exists under `~/.local/share/strata/install/` |
+| First request very slow after boot | Model loading cold (normal with autostart) | Wait; subsequent requests are immediate. opencode's `headerTimeout` (900 s) covers it |
 | `502` "cannot reach Strata server" | Instance file/port raced a restart | Usually self-heals on retry; check `systemctl --user restart strata-bridge` if persistent |
 | Bridge service fails to start | Port `18600` already taken | `./install.sh --port <free port>` and update harness base URLs |
 | `401` from harness despite bridge | Bridge running an old `proxy.mjs` after repo update | Re-run `./install.sh` (copies the new proxy and restarts) |
@@ -251,15 +321,25 @@ STRATA_BRIDGE_PORT=18699 node proxy.mjs &     # run manually
 curl -v http://127.0.0.1:18699/v1/models
 ```
 
-## 10. Upstream dependencies & version caveats
+## 11. Upstream dependencies & version caveats
 
-The bridge depends on two observable Strata implementation details, both
+The bridge depends on observable Strata implementation details, all
 observed in **Strata 0.2.32** (AppImage), control component **0.1.82**,
 engine **0.1.81-linux-x86_64-cuda-cuda13**:
 
 1. The serve process is launched as a Python process whose cmdline contains
-   `serve.server` plus `--config <path>` and `--port <n>`.
-2. The instance config JSON contains an `api_key` field (hex string).
+   `serve.server` plus `--config <path>` and `--port <n>`. (This also holds
+   for headless instances started by `strata runtime start` — verified.)
+2. The instance config JSON contains an `api_key` field (hex string) when
+   the instance was started by the desktop app. Headless/CLI instances have
+   no key; the server then accepts unauthenticated loopback requests.
+3. Autostart additionally uses the control component's CLI surface:
+   `strata.py profile create <name> --from-config <json>`, `strata.py
+   runtime start --profile <name> [--wait N] [--output json]`, the saved
+   profile store `~/.config/strata/profiles/<name>.json`, the runtime state
+   file `~/.local/state/strata/runtime/<name>.json` (field `host_pid`), and
+   `/health` reporting `loaded`. The owner host it spawns is detached
+   (`start_new_session=True`) and survives the CLI exiting.
 
 If a future Strata version renames the module, moves key material out of
 the instance JSON, or switches to a different server implementation, the
@@ -267,7 +347,7 @@ resolution step (§3) must be updated. Detection aid: `curl
 http://127.0.0.1:<strata port>/health` still works and reports
 `"api_key": true/false`, which can be used to sanity-check assumptions.
 
-## 11. Security notes
+## 12. Security notes
 
 - Bind address defaults to `127.0.0.1`; exposing it on a LAN would turn the
   bridge into an unauthenticated passthrough to the model (Strata's own key
@@ -278,7 +358,7 @@ http://127.0.0.1:<strata port>/health` still works and reports
 - The placeholder key recommended in harness configs carries no privilege;
   treat it as a label, not a credential.
 
-## 12. Testing checklist
+## 13. Testing checklist
 
 When modifying `proxy.mjs`, verify at minimum:
 
@@ -288,3 +368,11 @@ When modifying `proxy.mjs`, verify at minimum:
 4. Strata closed → `503` with the documented message.
 5. (Best-effort) restart Strata mid-session → next request succeeds without
    config changes (exercises the 401 retry and/or fresh resolution).
+6. Autostart on, no server running → first request blocks while the model
+   loads, then answers; concurrent requests share the single load (check
+   `journalctl` for one `autostart:` start sequence, and that
+   `~/.local/state/strata/runtime/` gains exactly one entry).
+7. Autostart on, server already running → request served immediately, no
+   spawn (no new runtime state entries, no `runtime start` in the journal).
+8. Autostart on, Strata control component missing → clean `503` and a
+   logged reason, no crash.

@@ -2,7 +2,7 @@
 # strata-bridge installer — sets up the bridge as a systemd user service.
 #
 # Usage:
-#   ./install.sh [--port PORT]
+#   ./install.sh [--port PORT] [--autostart[=PROFILE]]
 #
 # What it does:
 #   1. Finds a real Node.js binary (>= 18), shim-aware (mise / nvm / PATH).
@@ -10,16 +10,25 @@
 #   3. Writes ~/.config/systemd/user/strata-bridge.service and enables it.
 #   4. Prints the config snippets for opencode and hermes.
 #
+# With --autostart the bridge also starts the model on first use, Ollama-
+# style: the first request after boot waits while Strata loads the model
+# (a few minutes), then it stays loaded. --autostart=PROFILE pins which
+# Strata profile to start; without a value it is auto-detected.
+#
 # It never touches your harness configs — apply the snippets yourself (or
 # re-run install.sh after editing proxy.mjs to refresh the service).
 
 set -euo pipefail
 
 PORT=18600
+AUTOSTART=0
+AUTOSTART_PROFILE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port) PORT="${2:?--port needs a value}"; shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    --autostart) AUTOSTART=1; shift ;;
+    --autostart=*) AUTOSTART=1; AUTOSTART_PROFILE="${1#--autostart=}"; shift ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -73,6 +82,8 @@ esc() { printf '%s' "$1" | sed -e 's/[&\\]/\\&/g' -e 's/|/\\|/g'; }
 sed -e "s|__NODE__|$(esc "$NODE_BIN")|g" \
     -e "s|__HOME__|$(esc "$HOME")|g" \
     -e "s|__PORT__|$PORT|g" \
+    -e "s|__AUTOSTART__|$([ "$AUTOSTART" = 1 ] && echo 1 || echo 0)|g" \
+    -e "s|__PROFILE__|$(esc "$AUTOSTART_PROFILE")|g" \
     -e "s|__DOCS__|file://$APP_DIR/README.md|g" \
     "$REPO_DIR/strata-bridge.service.template" > "$UNIT"
 chmod 0644 "$UNIT"
@@ -92,7 +103,18 @@ else
 fi
 
 # Soft check: is a Strata model actually loaded? (503 until then is expected.)
-if command -v curl >/dev/null 2>&1; then
+# With autostart we deliberately don't probe through the bridge: hitting it
+# would trigger a model load, and the point is to load only on real harness
+# use. Checking the process table instead is side-effect free.
+if [[ "$AUTOSTART" == 1 ]]; then
+  if pgrep -f 'serve\.server' >/dev/null 2>&1; then
+    echo "Note: a Strata model server is already running — the bridge serves it."
+    echo "      Autostart only kicks in when nothing is loaded (e.g. after reboot)."
+  else
+    echo "Note: autostart is ON — nothing is loaded now; the first harness request"
+    echo "      will start the model (a few minutes) and it will stay loaded."
+  fi
+elif command -v curl >/dev/null 2>&1; then
   code="$(curl -s -o /dev/null -w '%{http_code}' -m 10 "http://127.0.0.1:$PORT/v1/models" || echo 000)"
   case "$code" in
     200) echo "Strata model server detected — the bridge is already serving it." ;;

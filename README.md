@@ -37,15 +37,18 @@ With strata-bridge:
 
 - Linux with **systemd user services**
 - **Node.js ≥ 18** (the bridge has zero npm dependencies)
-- The **Strata app** with at least one model loaded (the bridge answers `503`
-  with a clear message until then)
+- The **Strata app** at least once, with a model set up in it. After that the
+  bridge can also start the model itself (`--autostart`, see below) — the app
+  does not need to stay open.
 
 ## Install
 
 ```sh
 git clone <this repo> && cd strata-bridge
-./install.sh            # default port 18600
-./install.sh --port 19000   # or any port you prefer
+./install.sh                     # default port 18600
+./install.sh --port 19000        # or any port you prefer
+./install.sh --autostart         # also start the model on first use (Ollama-style)
+./install.sh --autostart=my-profile   # ...pinning a specific Strata profile
 ```
 
 The installer copies `proxy.mjs` to `~/.config/strata-bridge/`, writes
@@ -88,8 +91,50 @@ reports (Strata names it after the model, e.g. `qwen4-35b-a3b-balanced`).
 curl http://127.0.0.1:18600/v1/models        # lists the loaded model
 ```
 
-If Strata is not running, you get a readable `503` telling you to open the
-app — not a cryptic auth error.
+If no model server is running (and autostart is off), you get a readable
+`503` telling you what to do — not a cryptic auth error.
+
+## Lazy loading (Ollama-style)
+
+Installed with `--autostart`, the bridge behaves like Ollama's server:
+
+- **Nothing is loaded at login.** The bridge itself is a tiny always-on
+  proxy; the model stays out of VRAM until it is actually used.
+- **The first request starts the model.** It goes through Strata's own
+  `runtime start`, exactly as if you had run it from a terminal — the model
+  loads headless, with no app window needed. The request waits while the
+  model loads (typically a few minutes; the bridge gives up after 30).
+- **It then stays loaded.** The instance is managed by Strata and survives
+  bridge restarts, harness disconnects, and Strata app restarts — until
+  something explicitly stops it or the machine reboots. After a reboot the
+  first request simply starts it again.
+- **If you load the model in the Strata app anyway,** the bridge notices
+  within seconds and proxies to it — the two never collide, because Strata
+  itself refuses to run two instances of the same model.
+
+To stop a headless instance (e.g. to hand VRAM back to the Strata app):
+
+```sh
+strata runtime stop --profile qwen4-35b-a3b-balanced
+```
+
+(If `strata` is not on your PATH, run
+`~/.local/share/strata/components/control/<version>/python/bin/python3.12
+~/.local/share/strata/components/control/<version>/strata.py runtime stop
+--profile qwen4-35b-a3b-balanced` with the newest `<version>`.)
+
+Notes:
+
+- The profile is auto-detected from the model installed by Strata setup;
+  `--autostart=PROFILE` pins it explicitly. On first use the bridge creates
+  the saved Strata profile from your installed model config — a one-time,
+  harmless addition under `~/.config/strata/profiles/`.
+- Harnesses with short request timeouts may time out while a cold model
+  loads; the load continues in the background and the next request succeeds.
+  (opencode's shipped timeout is already generous.)
+- The model server Strata starts binds to `127.0.0.1` only, and runs
+  keyless on loopback — same trust model as the app's own server, plus the
+  bridge's loopback-only listener in front of it.
 
 ## Day-to-day
 
@@ -119,13 +164,12 @@ your harness config is not a secret — the bridge replaces it.
 The bridge forwards to the most recently loaded instance. See
 [AGENTS.md](AGENTS.md#multi-instance-behaviour) for details.
 
-**Can I load the model straight from opencode/Hermes, without Strata?**
-No — and the bridge doesn't try to. The model engine runs inside the Strata
-app; the bridge only proxies to it. So the one-time-per-boot flow stays:
-open Strata, load the model, and from then on every harness can use it with
-zero config changes — even across Strata restarts, which used to break the
-key every time. If Strata is closed, the bridge answers with a clear `503`
-instead of a cryptic auth error.
+**Do I still have to open the Strata app to use my models?**
+No — not with `--autostart`. The first harness request starts the model
+headless via Strata's own runtime, and it stays loaded afterwards (see
+[Lazy loading](#lazy-loading-ollama-style)). The app remains useful for
+setup, tuning, and stopping instances. If autostart is off, the old flow
+applies: open Strata, load the model, and the bridge picks it up.
 
 ## License
 

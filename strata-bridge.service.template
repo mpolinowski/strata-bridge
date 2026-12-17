@@ -6,6 +6,8 @@ Documentation=__DOCS__
 Type=simple
 ExecStart=__NODE__ __HOME__/.config/strata-bridge/proxy.mjs
 Environment=STRATA_BRIDGE_PORT=__PORT__
+Environment=STRATA_BRIDGE_AUTOSTART=__AUTOSTART__
+Environment=STRATA_BRIDGE_PROFILE=__PROFILE__
 Restart=on-failure
 RestartSec=2
 
